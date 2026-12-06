@@ -94,16 +94,30 @@ indexing. What an index reveals, plainly:
 
 ```go
 keys, err := c.AuditKeys(ctx) // once; keep them: these are the keys you trust
-check, err := c.CheckAudit(ctx, keys, nil, false)
+check, err := c.CheckAudit(ctx, keys, nil, false, 0)
 // keep check.Head and check.Pinned for the next check
-check, err = c.CheckAudit(ctx, check.Pinned, &check.Head, false)
+check, err = c.CheckAudit(ctx, check.Pinned, &check.Head, false, acknowledged)
+if errors.Is(err, moitus.ErrUnacknowledgedRestores) {
+	// the chain checks, and records a restore of the audit log: read check.Restores, keep
+	// check.Head, and acknowledge check.Head.Restores
+}
 ```
 
 `CheckAudit` takes in from the published keys only the keys a pinned one was rotated to, each
 signed by the key it replaced (`audit.Pin`), refusing a second rotation from one key; then it
 exports the chain from after the last head checked and checks every entry and the signed head
 (`audit.VerifyExport`), refusing a chain rewritten behind that head, and one of another region or
-organisation than the Client's (with `account`, the account's own chain). The chain is tamper-evident
+organisation than the Client's (with `account`, the account's own chain).
+
+When moitus's audit log was restored from a backup, an operator accepted the restore and the chain
+records it in an `audit.restored` entry: which entries the vault checked, which the backup kept,
+which were lost, and who accepted it (`check.Restores`, each entry's `Restored` and `Caller`). The
+head carries the chain's count of restores. `CheckAudit` asks the export from the last head with
+its count, so it checks from that head across the restore, and answers
+`ErrUnacknowledgedRestores`, with the check, until you acknowledge the head's count (the last
+argument). `check.Lost` says the last head was of entries a later restore lost, so only its
+count was checked. `AuditEvents` reads from a seq (`FromSeq`) and says the chain's count
+(`Restores`). The chain is tamper-evident
 against whoever can write moitus's database, not against whoever holds the region's signing key.
 Package `audit` checks an export you saved, with nothing but the pinned keys.
 
@@ -129,8 +143,9 @@ go test -race ./...
 
 - `internal/format`: the binding, sealed values and blind indexes against the contract's vectors
   (`formats/vectors`, pinned in `go.mod`), and the refusals each vector names.
-- `audit`: the contract's chains and heads, exports changed, cut or rolled back, and key rotations,
-  forged or forked.
+- `audit`: the contract's chains and heads, exports changed, cut or rolled back, key rotations,
+  forged or forked, and the contract's restored chains, checked from entry 1 and from the heads
+  before each restore, and its refused restores, each for its own reason.
 - `internal/sigv4`: AWS's own published example, and requests changed after signing.
 - the package itself, against `moitustest`: sealing and opening in one process and another, every
   refusal, erasure of a subject and of the organisation forgetting keys at once, leases and seal

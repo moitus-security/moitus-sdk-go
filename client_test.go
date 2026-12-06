@@ -457,7 +457,12 @@ func TestSubjectsAreRegisteredOncePerIdempotencyKey(t *testing.T) {
 
 // Many goroutines seal and open with one Client.
 func TestOneClientServesManyGoroutines(t *testing.T) {
-	_, _, c := world(t, moitustest.Options{MaxSeals: 10})
+	f, clk, _ := world(t, moitustest.Options{MaxSeals: 10})
+	// Its connections kept below the test server's listen backlog (128 on macOS), which 200 dials
+	// at once overflow.
+	cfg := f.Config()
+	cfg.HTTPClient = &http.Client{Transport: &http.Transport{MaxConnsPerHost: 32}}
+	c := client(t, f, clk, cfg)
 	ids := subjects(t, c, 4)
 	var wg sync.WaitGroup
 	errs := make(chan error, 200)
