@@ -100,9 +100,10 @@ func (c *Client) indexKey(ctx context.Context, field string, version uint32) (in
 		return k, nil
 	}
 	body := struct {
+		Purpose string   `json:"purpose,omitempty"`
 		Fields  []string `json:"fields"`
 		Version uint32   `json:"version,omitempty"`
-	}{[]string{field}, version}
+	}{c.purpose, []string{field}, version}
 	var out struct {
 		Items []struct {
 			Field     string `json:"field"`

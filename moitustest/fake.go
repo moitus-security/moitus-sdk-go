@@ -2,9 +2,20 @@
 // API's subjects, erasures, data keys, index keys and values as moitus does, with the real
 // formats, signatures checked and the same refusals (an unsigned request, a missing scope,
 // another organisation, a subject never registered or erased, a field of moitus's own, a value
-// that does not open). It keeps nothing on disk, and every key it makes is a test key that seals
-// nothing real. What it does not serve (buckets, the audit log, the account's administration
-// beyond its own account) answers 501, never a made-up answer.
+// that does not open). Each request's id is the caller's own when it names one
+// (Moitus-Request-Id), and every loan is recorded with it and its purpose (Loans).
+//
+// At the same address it answers a subset of the S3 API (moitus-api s3/), for any S3 library:
+// path-style, signed for s3 with the region us-east-1, auto or the fake's, the body by its SHA-256,
+// UNSIGNED-PAYLOAD or aws-chunked. CreateBucket; PutObject, its subject named in
+// x-amz-meta-moitus-subject (a subject never registered is refused 400 NoSuchSubject, an erased
+// one 410 SubjectErased), up to 64 MiB; GetObject, whole or one byte range; HeadObject, with the
+// user metadata; DeleteObject. An erased subject's objects answer 410 SubjectErased. Refusals are
+// S3's XML.
+//
+// It keeps nothing on disk, and every key it makes is a test key that seals nothing real. What it
+// does not serve (the API's buckets and files, the audit log, the account's administration beyond
+// its own account, every other S3 operation and option) answers 501, never a made-up answer.
 package moitustest
 
 import (
@@ -52,6 +63,7 @@ type Fake struct {
 	loans      []Loan
 	idempotent map[string][]byte
 	gone       map[string]bool // the ids of keys destroyed by an erasure
+	buckets    map[string]*bucket
 }
 
 type accessKey struct {
@@ -70,9 +82,11 @@ type dataKey struct {
 }
 
 // Loan is a key's loan, or its refusal, as the audit log records it: its type (data_key.lend,
-// data_key.open, index_key.lend), the subject, the purpose and object id given, and its result.
+// data_key.open, index_key.lend, value.seal, value.open), the subject, the purpose and object id
+// given, the request's id (the caller's own when it named one), and its result.
 type Loan struct {
 	Type, Subject, Purpose, ObjectID, Field string
+	RequestID                               string
 	Result                                  string // ok, or the refusal's code
 }
 
@@ -95,7 +109,7 @@ func New(o Options) *Fake {
 	}
 	f := &Fake{opts: o, Account: "acc_" + id20(), Organisation: "org_" + id20(), keys: map[string]accessKey{},
 		subjects: map[string]*subject{}, dataKeys: map[string]*dataKey{}, secrets: [][]byte{random(32)},
-		idempotent: map[string][]byte{}, gone: map[string]bool{}}
+		idempotent: map[string][]byte{}, gone: map[string]bool{}, buckets: map[string]*bucket{}}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	return f
 }
@@ -197,7 +211,7 @@ func problem(w http.ResponseWriter, status int, code moitus.Code, detail string)
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(moitus.Error{Status: status, Code: code, Title: http.StatusText(status), Detail: detail,
-		RequestID: "req_" + id20()})
+		RequestID: w.Header().Get("Moitus-Request-Id")})
 }
 
 func answer(w http.ResponseWriter, status int, v any) {
@@ -217,18 +231,25 @@ type caller struct {
 	key accessKey
 }
 
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{8,64}$`)
+
 func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
+	// The caller's own request id, or one made: answered, and recorded with each loan.
+	requestID := r.Header.Get("Moitus-Request-Id")
+	if !requestIDPattern.MatchString(requestID) {
+		requestID = "req_" + id20()
+	}
+	w.Header().Set("Moitus-Request-Id", requestID)
+	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		f.s3(w, r)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20+1))
 	if err != nil || len(body) > 8<<20 {
 		problem(w, http.StatusRequestEntityTooLarge, moitus.CodeInvalidRequest, "a request is at most 8 MiB")
 		return
 	}
-	id, err := sigv4.Verify(r, body, f.opts.Region, "moitus", func(id string) (string, bool) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		k, ok := f.keys[id]
-		return k.secret, ok
-	}, f.opts.Now())
+	id, err := sigv4.Verify(r, body, f.opts.Region, "moitus", f.secret, f.opts.Now())
 	if err != nil {
 		problem(w, http.StatusUnauthorized, moitus.CodeUnauthorised, "a request signed with a valid access key")
 		return
@@ -272,11 +293,17 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		f.need(w, c, moitus.ScopeFields, func() { f.sealValues(w, body) })
 	case route == "POST /v1/values/open":
 		f.need(w, c, moitus.ScopeFields, func() { f.openValues(w, body) })
-	case strings.HasPrefix(r.URL.Path, "/v1/"):
-		problem(w, http.StatusNotImplemented, moitus.CodeServerError, "moitustest does not serve "+route)
 	default:
-		problem(w, http.StatusNotFound, moitus.CodeNotFound, "no such address")
+		problem(w, http.StatusNotImplemented, moitus.CodeServerError, "moitustest does not serve "+route)
 	}
+}
+
+// secret is an access key's secret, by its id.
+func (f *Fake) secret(id string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, ok := f.keys[id]
+	return k.secret, ok
 }
 
 func (f *Fake) need(w http.ResponseWriter, c caller, scope moitus.Scope, then func()) {
@@ -506,7 +533,7 @@ func (f *Fake) lend(w http.ResponseWriter, body []byte) {
 			ObjectID string  `json:"object_id"`
 		} `json:"items"`
 	}
-	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 || (in.Purpose != "" && !purposePattern.MatchString(in.Purpose)) {
+	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 || !purpose(in.Purpose) {
 		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 items, a purpose of a-z, 0-9, _, . and -")
 		return
 	}
@@ -524,11 +551,11 @@ func (f *Fake) lend(w http.ResponseWriter, body []byte) {
 		}
 		if e := f.subjectError(s); e != nil {
 			out.Items = append(out.Items, keyAnswer{Subject: it.Subject, Error: e})
-			f.loans = append(f.loans, Loan{Type: "data_key.lend", Subject: s, Purpose: in.Purpose, ObjectID: it.ObjectID, Result: string(e.Code)})
+			f.loan(w, Loan{Type: "data_key.lend", Subject: s, Purpose: in.Purpose, ObjectID: it.ObjectID, Result: string(e.Code)})
 			continue
 		}
 		out.Items = append(out.Items, f.answerKey(f.newKey(s), f.opts.MaxSeals))
-		f.loans = append(f.loans, Loan{Type: "data_key.lend", Subject: s, Purpose: in.Purpose, ObjectID: it.ObjectID, Result: "ok"})
+		f.loan(w, Loan{Type: "data_key.lend", Subject: s, Purpose: in.Purpose, ObjectID: it.ObjectID, Result: "ok"})
 	}
 	answer(w, 200, out)
 }
@@ -541,7 +568,7 @@ func (f *Fake) openKeys(w http.ResponseWriter, body []byte) {
 			ObjectID string `json:"object_id"`
 		} `json:"items"`
 	}
-	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 || (in.Purpose != "" && !purposePattern.MatchString(in.Purpose)) {
+	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 || !purpose(in.Purpose) {
 		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 items, a purpose of a-z, 0-9, _, . and -")
 		return
 	}
@@ -562,13 +589,19 @@ func (f *Fake) openKeys(w http.ResponseWriter, body []byte) {
 				code = moitus.CodeErased
 			}
 			out.Items = append(out.Items, keyAnswer{KeyID: it.KeyID, Error: &itemError{Code: code}})
-			f.loans = append(f.loans, Loan{Type: "data_key.open", Purpose: in.Purpose, ObjectID: it.ObjectID, Result: string(code)})
+			f.loan(w, Loan{Type: "data_key.open", Purpose: in.Purpose, ObjectID: it.ObjectID, Result: string(code)})
 			continue
 		}
 		out.Items = append(out.Items, f.answerKey(k, 0))
-		f.loans = append(f.loans, Loan{Type: "data_key.open", Subject: k.owner.Subject, Purpose: in.Purpose, ObjectID: it.ObjectID, Result: "ok"})
+		f.loan(w, Loan{Type: "data_key.open", Subject: k.owner.Subject, Purpose: in.Purpose, ObjectID: it.ObjectID, Result: "ok"})
 	}
 	answer(w, 200, out)
+}
+
+// loan records a loan under the request's id; mu held.
+func (f *Fake) loan(w http.ResponseWriter, l Loan) {
+	l.RequestID = w.Header().Get("Moitus-Request-Id")
+	f.loans = append(f.loans, l)
 }
 
 // erasedKey says whether a key id was destroyed by an erasure: the fake keeps the ids.

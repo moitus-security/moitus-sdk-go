@@ -12,11 +12,12 @@ import (
 
 func (f *Fake) indexKeys(w http.ResponseWriter, body []byte) {
 	var in struct {
+		Purpose string   `json:"purpose"`
 		Fields  []string `json:"fields"`
 		Version *uint32  `json:"version"`
 	}
-	if strict(body, &in) != nil || len(in.Fields) < 1 || len(in.Fields) > 1000 || (in.Version != nil && *in.Version < 1) {
-		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 fields, a version from 1")
+	if strict(body, &in) != nil || len(in.Fields) < 1 || len(in.Fields) > 1000 || (in.Version != nil && *in.Version < 1) || !purpose(in.Purpose) {
+		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 fields, a version from 1, a purpose of a-z, 0-9, _, . and -")
 		return
 	}
 	version := uint32(len(f.secrets))
@@ -47,24 +48,28 @@ func (f *Fake) indexKeys(w http.ResponseWriter, body []byte) {
 			return
 		}
 		out.Items = append(out.Items, item{field, version, b64(key), f.opts.Now().Add(f.opts.Lease).UTC().Format(timeFormat)})
-		f.loans = append(f.loans, Loan{Type: "index_key.lend", Field: field, Result: "ok"})
+		f.loan(w, Loan{Type: "index_key.lend", Field: field, Purpose: in.Purpose, Result: "ok"})
 	}
 	answer(w, 200, out)
 }
+
+// purpose says whether a loan's purpose is absent or of the contract's shape.
+func purpose(p string) bool { return p == "" || purposePattern.MatchString(p) }
 
 const timeFormat = "2006-01-02T15:04:05.000Z07:00"
 
 func (f *Fake) sealValues(w http.ResponseWriter, body []byte) {
 	var in struct {
-		Items []struct {
+		Purpose string `json:"purpose"`
+		Items   []struct {
 			Subject *string `json:"subject"`
 			Field   string  `json:"field"`
 			Text    *string `json:"text"`
 			Bytes   *string `json:"bytes"`
 		} `json:"items"`
 	}
-	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 {
-		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 items")
+	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 || !purpose(in.Purpose) {
+		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 items, a purpose of a-z, 0-9, _, . and -")
 		return
 	}
 	type item struct {
@@ -109,21 +114,22 @@ func (f *Fake) sealValues(w http.ResponseWriter, body []byte) {
 			return
 		}
 		out.Items = append(out.Items, item{Sealed: format.Text(sealed)})
-		f.loans = append(f.loans, Loan{Type: "value.seal", Subject: s, Field: it.Field, Result: "ok"})
+		f.loan(w, Loan{Type: "value.seal", Subject: s, Field: it.Field, Purpose: in.Purpose, Result: "ok"})
 	}
 	answer(w, 200, out)
 }
 
 func (f *Fake) openValues(w http.ResponseWriter, body []byte) {
 	var in struct {
-		Items []struct {
+		Purpose string `json:"purpose"`
+		Items   []struct {
 			Sealed  string  `json:"sealed"`
 			Field   string  `json:"field"`
 			Subject *string `json:"subject"`
 		} `json:"items"`
 	}
-	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 {
-		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 items")
+	if strict(body, &in) != nil || len(in.Items) < 1 || len(in.Items) > 1000 || !purpose(in.Purpose) {
+		problem(w, 400, moitus.CodeInvalidRequest, "1 to 1,000 items, a purpose of a-z, 0-9, _, . and -")
 		return
 	}
 	type item struct {
@@ -155,7 +161,7 @@ func (f *Fake) openValues(w http.ResponseWriter, body []byte) {
 			b := b64(plain)
 			out.Items = append(out.Items, item{Bytes: &b})
 		}
-		f.loans = append(f.loans, Loan{Type: "value.open", Subject: s, Field: it.Field, Result: result})
+		f.loan(w, Loan{Type: "value.open", Subject: s, Field: it.Field, Purpose: in.Purpose, Result: result})
 	}
 	answer(w, 200, out)
 }

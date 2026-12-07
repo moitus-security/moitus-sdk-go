@@ -36,8 +36,8 @@ type Config struct {
 	// Organisation is the organisation an account's key acts as (Moitus-Organisation). An
 	// organisation's key may leave it empty.
 	Organisation string
-	// Purpose is written to the audit entry of every key the Client borrows (`support`), when
-	// a call gives none.
+	// Purpose is written to the audit entry of every key the Client borrows and every value moitus
+	// seals or opens for it (`support`), when a call gives none.
 	Purpose string
 	// HTTPClient sends the requests; http.DefaultClient when nil.
 	HTTPClient *http.Client
@@ -65,7 +65,20 @@ var (
 	purposePattern   = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
 	regionPattern    = regexp.MustCompile(`^[a-z0-9-]{1,16}$`)
 	orgPattern       = regexp.MustCompile(`^org_[0-9a-z]{20}$`)
+	requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{8,64}$`)
 )
+
+type requestIDKey struct{}
+
+// WithRequestID is ctx with the caller's own id for every request made with it
+// (Moitus-Request-Id): moitus answers with it and records it as the request_id of each audit
+// entry the request writes, so a loan is found by the caller's reference. 8 to 64 of A-Z, a-z,
+// 0-9, ., _ and -, opaque: the caller's request id, never a name, an email or another personal
+// value, as it is written plain in the audit log. A request with an id of another shape is refused
+// before it is sent.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
 
 // New makes a Client. Every address is https, but for a loopback address (a test's).
 func New(c Config) (*Client, error) {
@@ -234,6 +247,10 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 }
 
 func (c *Client) send(ctx context.Context, r request) (*http.Response, error) {
+	requestID, named := ctx.Value(requestIDKey{}).(string)
+	if named && !requestIDPattern.MatchString(requestID) {
+		return nil, &Error{Code: CodeInvalidRequest, Detail: "a request id is 8 to 64 of A-Z, a-z, 0-9, ., _ and -"}
+	}
 	region := r.region
 	if region == "" {
 		region = c.region
@@ -258,6 +275,9 @@ func (c *Client) send(ctx context.Context, r request) (*http.Response, error) {
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if named {
+		req.Header.Set("Moitus-Request-Id", requestID)
 	}
 	if c.organisation != "" && !r.noOrganisation {
 		req.Header.Set("Moitus-Organisation", c.organisation)

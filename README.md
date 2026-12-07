@@ -41,11 +41,20 @@ value, err := c.Open(ctx, row.Subject, "patients.phone", row.Phone)
   copied into another person's row is refused (`ErrWrongSubject`), one moved to another column or
   changed does not open (`ErrDoesNotOpen`), and neither gives anything of itself.
 - `Borrow` borrows the keys of many subjects in one request before a batch of `Seal`s; `OpenAll`
-  opens many values with one request for the keys it lacks.
+  opens many values with one request for the keys it lacks. `BorrowFor(ctx, "form-118", …)` does
+  the same and records your id of what the keys seal (1 to 256 bytes, sealed in the audit log) with
+  each loan it asks; a subject whose key is in memory is not asked again.
 - `OpenOnce` opens with a loan of its own, recorded in the audit log with its purpose and object
   id (`moitus.Loan{Purpose: "support", ObjectID: "ticket-81"}`), and keeps no key.
 - `SealValues` and `OpenValues` have moitus seal and open, for code that should hold no key even
   for minutes.
+- `Config.Purpose` (`intake`, `support`) is written to the audit entry of every key the Client
+  borrows, every index key, and every value moitus seals or opens for it.
+- `moitus.WithRequestID(ctx, "case-5521.req_1")` names your own id for the requests made with
+  `ctx`: moitus answers with it and records it as the `request_id` of each audit entry they write,
+  so a loan is found by your reference. 8 to 64 of `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`; it is
+  written plain in the audit log, so use your request id, never a name or an email. Another shape
+  is refused before anything is sent.
 - Errors are `*moitus.Error`, matched with `errors.Is(err, moitus.ErrErased)` and the other `Err…`
   values; a batch answers each item's.
 
@@ -132,8 +141,23 @@ c := f.Client() // a Client of the fake, with every scope; f.Client(moitus.Scope
 It answers subjects, erasures, data keys, index keys and values as moitus does, with the real
 formats, signatures checked and the same refusals; `f.Erase` erases a subject as another process
 would, `f.RotateIndexSecret` rotates the index secret, and `f.Loans` lists every key's loan with
-its purpose and object id. Buckets, files and the audit log it does not serve (501). Every key it
-makes is a test key.
+its purpose, object id and request id (yours, when you named one).
+
+At the same address it answers part of the S3 API, for any S3 library (path-style; the region
+`us-east-1`, `auto` or the fake's):
+
+```go
+cfg := f.Config()
+s3c := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(f.URL()), UsePathStyle: true,
+	Credentials: credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, "")})
+```
+
+`CreateBucket`; `PutObject` up to 64 MiB, its subject in `x-amz-meta-moitus-subject` (one never
+registered is refused `400 NoSuchSubject`, an erased one `410 SubjectErased`); `GetObject`, whole
+or one byte range; `HeadObject`, with the user metadata; `DeleteObject`. After `f.Erase`, the
+subject's objects answer `410 SubjectErased`. Refusals are S3's XML. Every other S3 operation and
+option, the API's buckets and files, and the audit log it does not serve (501). Every key it makes
+is a test key.
 
 ## Tests
 
@@ -146,12 +170,17 @@ go test -race ./...
 - `audit`: the contract's chains and heads, exports changed, cut or rolled back, key rotations,
   forged or forked, and the contract's restored chains, checked from entry 1 and from the heads
   before each restore, and its refused restores, each for its own reason.
-- `internal/sigv4`: AWS's own published example, and requests changed after signing.
+- `internal/sigv4`: AWS's own published examples (a request, an upload in signed chunks), S3's
+  payloads (unsigned, unsigned chunks with a trailer, signed chunks with a signed trailer), and
+  requests and bodies changed after signing.
+- `moitustest`: the S3 subset with the official AWS Go library (a test dependency only), over HTTP
+  and, in chunks, over TLS: subjects, byte ranges, erasure, scopes, regions, and every refusal.
 - the package itself, against `moitustest`: sealing and opening in one process and another, every
   refusal, erasure of a subject and of the organisation forgetting keys at once, leases and seal
   counts, a key lent while its subject is being erased, an erasure refused, one subject's erasure
   never stopping the Client, loans of their own, the blind index and its rotation, signatures,
-  scopes and organisations, redirects never followed, and many goroutines on one Client.
+  scopes and organisations, redirects never followed, many goroutines on one Client, and the
+  purpose, object id and request id on every loan.
 
 ## Releases
 

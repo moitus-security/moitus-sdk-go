@@ -85,6 +85,20 @@ func checkField(field string) error {
 // request, not one per subject. Each subject's refusal is in the error, joined; an erased
 // subject's keys are forgotten.
 func (c *Client) Borrow(ctx context.Context, subjects ...string) error {
+	return c.borrowAll(ctx, "", subjects)
+}
+
+// BorrowFor is Borrow with the caller's id of what the keys seal (a form, a case: 1 to 256 bytes),
+// sealed in the audit entry of each loan it asks. A subject whose key is in memory is not asked
+// again, and its loan keeps the object id it was borrowed for.
+func (c *Client) BorrowFor(ctx context.Context, objectID string, subjects ...string) error {
+	if objectID == "" || len(objectID) > 256 {
+		return &Error{Code: CodeInvalidRequest, Detail: "an object id is 1 to 256 bytes"}
+	}
+	return c.borrowAll(ctx, objectID, subjects)
+}
+
+func (c *Client) borrowAll(ctx context.Context, objectID string, subjects []string) error {
 	var need []string
 	seen := map[string]bool{}
 	for _, s := range subjects {
@@ -102,26 +116,27 @@ func (c *Client) Borrow(ctx context.Context, subjects ...string) error {
 	var errs []error
 	for len(need) > 0 {
 		n := min(len(need), maxItems)
-		_, borrowErrs := c.borrow(ctx, need[:n], false)
+		_, borrowErrs := c.borrow(ctx, need[:n], objectID, false)
 		errs = append(errs, borrowErrs...)
 		need = need[n:]
 	}
 	return errors.Join(errs...)
 }
 
-// borrow borrows a new key for each subject and keeps it; each refusal is returned. With reserve,
-// each key's first seal is taken for the caller before any other goroutine can spend it, and a
-// copy of the key answered.
-func (c *Client) borrow(ctx context.Context, subjects []string, reserve bool) ([]lent, []error) {
+// borrow borrows a new key for each subject, for an object id when one is given, and keeps it;
+// each refusal is returned. With reserve, each key's first seal is taken for the caller before any
+// other goroutine can spend it, and a copy of the key answered.
+func (c *Client) borrow(ctx context.Context, subjects []string, objectID string, reserve bool) ([]lent, []error) {
 	type item struct {
-		Subject *string `json:"subject"`
+		Subject  *string `json:"subject"`
+		ObjectID string  `json:"object_id,omitempty"`
 	}
 	body := struct {
 		Purpose string `json:"purpose,omitempty"`
 		Items   []item `json:"items"`
 	}{Purpose: c.purpose}
 	for _, s := range subjects {
-		body.Items = append(body.Items, item{nullable(s)})
+		body.Items = append(body.Items, item{nullable(s), objectID})
 	}
 	var out struct{ Items []apiKey }
 	if err := c.do(ctx, request{method: "POST", path: "/v1/data-keys", body: body}, &out); err != nil {
@@ -177,7 +192,7 @@ func (c *Client) Seal(ctx context.Context, subject, field string, value []byte) 
 	}
 	l, ok := c.keys.sealer(c.region, subject)
 	if !ok {
-		keys, errs := c.borrow(ctx, []string{subject}, true)
+		keys, errs := c.borrow(ctx, []string{subject}, "", true)
 		if len(errs) > 0 {
 			return "", errs[0]
 		}
@@ -407,16 +422,18 @@ type SealResult struct {
 
 // SealValues has moitus seal values (POST /v1/values/seal), for code that cannot hold a key even
 // for minutes: the values travel to moitus, over TLS, and no key reaches this process. At most
-// 1,000 values, each at most 1 MiB, the request at most 8 MiB.
+// 1,000 values, each at most 1 MiB, the request at most 8 MiB. Each is in the audit log with the
+// Client's purpose.
 func (c *Client) SealValues(ctx context.Context, values []ToSeal) ([]SealResult, error) {
 	type item struct {
 		Subject *string `json:"subject"`
 		Field   string  `json:"field"`
 		Bytes   string  `json:"bytes"`
 	}
-	var body struct {
-		Items []item `json:"items"`
-	}
+	body := struct {
+		Purpose string `json:"purpose,omitempty"`
+		Items   []item `json:"items"`
+	}{Purpose: c.purpose}
 	if len(values) == 0 || len(values) > maxItems {
 		return nil, &Error{Code: CodeInvalidRequest, Detail: "1 to 1,000 values"}
 	}
@@ -450,16 +467,17 @@ func (c *Client) SealValues(ctx context.Context, values []ToSeal) ([]SealResult,
 }
 
 // OpenValues has moitus open sealed values (POST /v1/values/open), at the Client's region: no key
-// reaches this process. At most 1,000 values.
+// reaches this process. At most 1,000 values, each in the audit log with the Client's purpose.
 func (c *Client) OpenValues(ctx context.Context, values []Sealed) ([]Opened, error) {
 	type item struct {
 		Sealed  string  `json:"sealed"`
 		Field   string  `json:"field"`
 		Subject *string `json:"subject"`
 	}
-	var body struct {
-		Items []item `json:"items"`
-	}
+	body := struct {
+		Purpose string `json:"purpose,omitempty"`
+		Items   []item `json:"items"`
+	}{Purpose: c.purpose}
 	if len(values) == 0 || len(values) > maxItems {
 		return nil, &Error{Code: CodeInvalidRequest, Detail: "1 to 1,000 values"}
 	}
