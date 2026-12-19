@@ -88,13 +88,16 @@ func (c *Client) RenameOrganisation(ctx context.Context, id, name string) (Organ
 // Scope is what an access key may do.
 type Scope string
 
-// The scopes.
+// The scopes. ScopeSubjects registers, lists and reads subjects; besides, it reads only what every
+// key reads (its account and its organisations), so a program that only registers subjects holds
+// no ScopeAdmin. ScopeAdmin holds it too, and may give it.
 const (
-	ScopeFiles  Scope = "files"
-	ScopeFields Scope = "fields"
-	ScopeAdmin  Scope = "admin"
-	ScopeAudit  Scope = "audit"
-	ScopeErase  Scope = "erase"
+	ScopeFiles    Scope = "files"
+	ScopeFields   Scope = "fields"
+	ScopeAdmin    Scope = "admin"
+	ScopeSubjects Scope = "subjects"
+	ScopeAudit    Scope = "audit"
+	ScopeErase    Scope = "erase"
 )
 
 // AccessKey is an access key, never with its secret but in the answer that creates it.
@@ -152,9 +155,9 @@ type Subject struct {
 	Erasure   string    `json:"erasure,omitempty"`
 }
 
-// CreateSubjects registers count subjects (1 to 1,000) at the organisation's home region, and
-// answers each one's id, to keep beside the organisation's own record. idempotencyKey, when
-// given, makes a request retried after a lost answer register nobody twice.
+// CreateSubjects registers count subjects (1 to 1,000; the subjects scope) at the organisation's
+// home region, and answers each one's id, to keep beside the organisation's own record.
+// idempotencyKey, when given, makes a request retried after a lost answer register nobody twice.
 func (c *Client) CreateSubjects(ctx context.Context, count int, idempotencyKey string) ([]Subject, error) {
 	r := request{method: "POST", path: "/v1/subjects", body: map[string]int{"count": count}}
 	if idempotencyKey != "" {
@@ -177,7 +180,7 @@ func (c *Client) Subject(ctx context.Context, id string) (Subject, error) {
 	return out, err
 }
 
-// Subjects lists the organisation's subjects.
+// Subjects lists the organisation's subjects (the subjects or audit scope).
 func (c *Client) Subjects(ctx context.Context, l List) (Page[Subject], error) {
 	var p Page[Subject]
 	return p, c.do(ctx, request{method: "GET", path: "/v1/subjects", query: l.query()}, &p)

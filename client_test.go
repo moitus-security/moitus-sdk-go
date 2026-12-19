@@ -397,7 +397,7 @@ func TestEveryRequestIsSignedAndRefusedOutsideItsKey(t *testing.T) {
 	}
 	fields := client(t, f, clk, f.Config(moitus.ScopeFields))
 	if _, err := fields.CreateSubjects(ctx, 1, ""); !errors.Is(err, moitus.ErrForbidden) {
-		t.Errorf("subjects without the admin scope: %v", err)
+		t.Errorf("subjects without the subjects scope: %v", err)
 	}
 	admin := client(t, f, clk, f.Config(moitus.ScopeAdmin))
 	if _, err := admin.Seal(ctx, "", "clinic.note", []byte("x")); !errors.Is(err, moitus.ErrForbidden) {
@@ -438,6 +438,49 @@ func TestEveryRequestIsSignedAndRefusedOutsideItsKey(t *testing.T) {
 	cfg.Addresses = map[string]string{"us": redirect.URL}
 	if _, err := client(t, f, clk, cfg).Account(ctx); err == nil || followed.Load() {
 		t.Errorf("a redirect followed: %v", err)
+	}
+}
+
+// A key of the subjects scope registers, lists and reads subjects, and is refused erasing and
+// sealing; admin holds subjects, and audit lists and reads subjects and erasures.
+func TestTheSubjectsScopeRegistersSubjectsAndNothingElse(t *testing.T) {
+	f, clk, _ := world(t, moitustest.Options{})
+	subjects := client(t, f, clk, f.Config(moitus.ScopeSubjects))
+	made, err := subjects.CreateSubjects(ctx, 2, "")
+	if err != nil || len(made) != 2 {
+		t.Fatalf("registered: %v %v", made, err)
+	}
+	if p, err := subjects.Subjects(ctx, moitus.List{}); err != nil || len(p.Items) != 2 {
+		t.Errorf("listed: %v %v", p, err)
+	}
+	if s, err := subjects.Subject(ctx, made[0].ID); err != nil || s.ID != made[0].ID {
+		t.Errorf("read: %v %v", s, err)
+	}
+	if _, err := subjects.EraseSubject(ctx, made[0].ID, made[0].ID); !errors.Is(err, moitus.ErrForbidden) {
+		t.Errorf("an erasure: %v", err)
+	}
+	if _, err := subjects.Seal(ctx, made[0].ID, "clinic.note", []byte("x")); !errors.Is(err, moitus.ErrForbidden) {
+		t.Errorf("a seal: %v", err)
+	}
+	if _, err := client(t, f, clk, f.Config(moitus.ScopeAdmin)).CreateSubjects(ctx, 1, ""); err != nil {
+		t.Errorf("admin: %v", err)
+	}
+	audit := client(t, f, clk, f.Config(moitus.ScopeAudit))
+	if _, err := audit.Subject(ctx, made[1].ID); err != nil {
+		t.Errorf("audit reads: %v", err)
+	}
+	if _, err := audit.CreateSubjects(ctx, 1, ""); !errors.Is(err, moitus.ErrForbidden) {
+		t.Errorf("audit registers: %v", err)
+	}
+	e, err := client(t, f, clk, f.Config(moitus.ScopeErase)).EraseSubject(ctx, made[0].ID, made[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := audit.Erasures(ctx, moitus.List{}); err != nil || len(p.Items) != 1 {
+		t.Errorf("audit lists erasures: %v %v", p, err)
+	}
+	if got, err := audit.Erasure(ctx, e.ID); err != nil || got.ID != e.ID {
+		t.Errorf("audit reads an erasure: %v %v", got, err)
 	}
 }
 

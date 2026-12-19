@@ -136,7 +136,7 @@ func (f *Fake) AccountConfig(scopes ...moitus.Scope) moitus.Config {
 
 func (f *Fake) config(organisation bool, scopes []moitus.Scope) moitus.Config {
 	if len(scopes) == 0 {
-		scopes = []moitus.Scope{moitus.ScopeFiles, moitus.ScopeFields, moitus.ScopeAdmin, moitus.ScopeAudit, moitus.ScopeErase}
+		scopes = []moitus.Scope{moitus.ScopeFiles, moitus.ScopeFields, moitus.ScopeAdmin, moitus.ScopeSubjects, moitus.ScopeAudit, moitus.ScopeErase}
 	}
 	k := accessKey{secret: base64.RawURLEncoding.EncodeToString(random(30)), scopes: map[moitus.Scope]bool{}, organisation: organisation}
 	for _, s := range scopes {
@@ -272,27 +272,27 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /v1/account":
 		f.account(w)
 	case route == "POST /v1/subjects":
-		f.need(w, c, moitus.ScopeAdmin, func() { f.createSubjects(w, r, c, body) })
+		f.need(w, c, func() { f.createSubjects(w, r, c, body) }, moitus.ScopeSubjects)
 	case route == "GET /v1/subjects":
-		f.need(w, c, moitus.ScopeAdmin, func() { f.listSubjects(w) })
+		f.need(w, c, func() { f.listSubjects(w) }, moitus.ScopeSubjects, moitus.ScopeAudit)
 	case r.Method == "GET" && subjectPath.MatchString(r.URL.Path):
-		f.need(w, c, moitus.ScopeAdmin, func() { f.getSubject(w, subjectPath.FindStringSubmatch(r.URL.Path)[1]) })
+		f.need(w, c, func() { f.getSubject(w, subjectPath.FindStringSubmatch(r.URL.Path)[1]) }, moitus.ScopeSubjects, moitus.ScopeAudit)
 	case route == "POST /v1/erasures":
-		f.need(w, c, moitus.ScopeErase, func() { f.eraseRequest(w, c, body) })
+		f.need(w, c, func() { f.eraseRequest(w, c, body) }, moitus.ScopeErase)
 	case route == "GET /v1/erasures":
-		f.need(w, c, moitus.ScopeErase, func() { answer(w, 200, moitus.Page[moitus.Erasure]{Items: reversed(f.erasures)}) })
+		f.need(w, c, func() { answer(w, 200, moitus.Page[moitus.Erasure]{Items: reversed(f.erasures)}) }, moitus.ScopeErase, moitus.ScopeAudit)
 	case r.Method == "GET" && erasurePath.MatchString(r.URL.Path):
-		f.need(w, c, moitus.ScopeErase, func() { f.getErasure(w, erasurePath.FindStringSubmatch(r.URL.Path)[1]) })
+		f.need(w, c, func() { f.getErasure(w, erasurePath.FindStringSubmatch(r.URL.Path)[1]) }, moitus.ScopeErase, moitus.ScopeAudit)
 	case route == "POST /v1/data-keys":
-		f.need(w, c, moitus.ScopeFields, func() { f.lend(w, body) })
+		f.need(w, c, func() { f.lend(w, body) }, moitus.ScopeFields)
 	case route == "POST /v1/data-keys/open":
-		f.need(w, c, moitus.ScopeFields, func() { f.openKeys(w, body) })
+		f.need(w, c, func() { f.openKeys(w, body) }, moitus.ScopeFields)
 	case route == "POST /v1/index-keys":
-		f.need(w, c, moitus.ScopeFields, func() { f.indexKeys(w, body) })
+		f.need(w, c, func() { f.indexKeys(w, body) }, moitus.ScopeFields)
 	case route == "POST /v1/values/seal":
-		f.need(w, c, moitus.ScopeFields, func() { f.sealValues(w, body) })
+		f.need(w, c, func() { f.sealValues(w, body) }, moitus.ScopeFields)
 	case route == "POST /v1/values/open":
-		f.need(w, c, moitus.ScopeFields, func() { f.openValues(w, body) })
+		f.need(w, c, func() { f.openValues(w, body) }, moitus.ScopeFields)
 	default:
 		problem(w, http.StatusNotImplemented, moitus.CodeServerError, "moitustest does not serve "+route)
 	}
@@ -306,12 +306,15 @@ func (f *Fake) secret(id string) (string, bool) {
 	return k.secret, ok
 }
 
-func (f *Fake) need(w http.ResponseWriter, c caller, scope moitus.Scope, then func()) {
-	if !c.key.scopes[scope] {
-		problem(w, http.StatusForbidden, moitus.CodeForbidden, fmt.Sprintf("the %s scope", scope))
-		return
+// need serves a request whose key holds one of these scopes, as moitus does: admin holds subjects.
+func (f *Fake) need(w http.ResponseWriter, c caller, then func(), scopes ...moitus.Scope) {
+	for _, scope := range scopes {
+		if c.key.scopes[scope] || scope == moitus.ScopeSubjects && c.key.scopes[moitus.ScopeAdmin] {
+			then()
+			return
+		}
 	}
-	then()
+	problem(w, http.StatusForbidden, moitus.CodeForbidden, fmt.Sprintf("the %s scope", scopes[0]))
 }
 
 func reversed[T any](s []T) []T {
