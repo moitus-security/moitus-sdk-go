@@ -69,12 +69,27 @@ func CheckField(field string) error {
 	return nil
 }
 
+// Fits says whether every field is short enough for its two-byte length.
+func Fits(fields ...[]byte) bool {
+	for _, f := range fields {
+		if len(f) > 0xffff {
+			return false
+		}
+	}
+	return true
+}
+
 func lp(b []byte) []byte {
 	return append(binary.BigEndian.AppendUint16(nil, uint16(len(b))), b...)
 }
 
 // Binding is formats/binding.md: the label, the context, then each field, each length-prefixed.
+// Nil when a field is longer than its two-byte length can say (65,535 bytes): such a field binds
+// nothing, and nothing is signed or sealed under it.
 func Binding(context string, fields ...[]byte) []byte {
+	if !Fits(fields...) {
+		return nil
+	}
 	out := lp([]byte("moitus-binding/1"))
 	out = append(out, lp([]byte(context))...)
 	for _, f := range fields {
@@ -216,8 +231,15 @@ func FromText(text string) ([]byte, error) {
 // ---- the blind index (formats/index.md) ----
 
 // IndexKey derives a field's index key from an index secret's version. Only moitus holds the
-// secret; the library is lent the keys, and derives none itself but in tests.
+// secret; the library is lent the keys, and derives none itself but in tests. Only for an owner
+// and a field Seal takes, so each binding says its owner and field.
 func IndexKey(secret []byte, o Owner, field string, version uint32) ([]byte, error) {
+	if err := o.Check(); err != nil {
+		return nil, err
+	}
+	if err := CheckField(field); err != nil {
+		return nil, err
+	}
 	return hkdf.Key(sha256.New, secret, nil, string(IndexBinding(o, field, version)), 32)
 }
 

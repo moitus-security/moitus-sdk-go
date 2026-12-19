@@ -1,3 +1,5 @@
+filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
+filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
 github.com/aws/aws-sdk-go-v2 v1.49.0 h1:nfIScsXPSCz+vXIKz49IjNPHmC4oT72SLPVc8P0OBbU=
 github.com/aws/aws-sdk-go-v2 v1.49.0/go.mod h1:XwfdWCjuiyYPbYF4ObLoa5I25KjV0ry6d105smVjNKY=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.29 h1:LfdRwpJ0Dfh+vpqHevmmnFnMoc3/lfB4pdHOfWpLfH4=
@@ -22,5 +24,5 @@ github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1 h1:fOeEIKMlgwKbMFSNMM+pLo2NPRJ1
 github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1/go.mod h1:xHaAZkbYuIc9UtLZxdoeyhzmx06g1paDjPkHgljJU/I=
 github.com/aws/smithy-go v1.28.11 h1:2aArhkXe0dFld6IFMlaVy47SbSdU/ZGbDaE7X2DjZkI=
 github.com/aws/smithy-go v1.28.11/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
-github.com/moitus-security/moitus-api v0.0.0-20261207230521-0059a1198ee2 h1:oWu3fOrVuqZCWnZRrE9DqwjQgMXNF7p27WW7ravnk/g=
-github.com/moitus-security/moitus-api v0.0.0-20261207230521-0059a1198ee2/go.mod h1:cfY9sVc+3lbB1IPxqmvStzvIhKnf6/t0PzpaumYc8lU=
+github.com/moitus-security/moitus-api v0.0.0-20261219221611-2d7807c4e819 h1:3Z+VkEJLq7teytlNcKi3GlPV+mvV0jQSO3n8lOwR+DA=
+github.com/moitus-security/moitus-api v0.0.0-20261219221611-2d7807c4e819/go.mod h1://zN6/nhHAbBajFeCQDO/EIZUhESL8NzNS8d0snLQD0=

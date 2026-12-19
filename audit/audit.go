@@ -8,8 +8,6 @@ package audit
 import (
 	"bufio"
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -22,9 +20,6 @@ import (
 
 	"github.com/moitus-security/moitus-sdk-go/internal/format"
 )
-
-// Algorithm is how a head is signed: ECDSA P-256 over the SHA-256 of its bytes, ASN.1 DER.
-const Algorithm = "ecdsa-p256-sha256"
 
 // TimeFormat is how an entry's and a head's times are written: UTC, with milliseconds.
 const TimeFormat = "2006-01-02T15:04:05.000Z"
@@ -127,26 +122,37 @@ type Chain struct {
 
 func (e Entry) chain() Chain { return Chain{e.Region, e.Account, e.Organisation, e.Environment} }
 
-// Hash is an entry's hash after prev (formats/audit.md, "The hash").
+// Hash is an entry's hash after prev (formats/audit.md, "The hash"); nil for an entry with a
+// field too long for its length to say, which never chains.
 func Hash(e Entry, prev []byte) []byte {
 	version := []byte{}
 	if e.KeyVersion != 0 {
 		version = binary.BigEndian.AppendUint32(nil, e.KeyVersion)
+	}
+	var more [][]byte
+	if r := e.Restored; r != nil {
+		more = [][]byte{u64(r.Restores), u64(r.CheckedSeq), u64(r.RestoredSeq), r.RestoredHash, u64(r.SignedSeq), r.SignedHash}
 	}
 	b := format.Binding("audit-entry",
 		prev, binary.BigEndian.AppendUint64(nil, e.Seq), []byte(e.At), []byte(e.Region), []byte(e.Account),
 		[]byte(e.Organisation), []byte(e.Environment), []byte(e.Type), []byte(e.Result), []byte(e.Error),
 		[]byte(e.Caller), []byte(e.ActingAs), []byte(e.RequestID), []byte(e.Subject), version, []byte(e.Purpose),
 		[]byte(e.Bucket), []byte(e.Object))
-	if r := e.Restored; r != nil {
-		for _, f := range [][]byte{u64(r.Restores), u64(r.CheckedSeq), u64(r.RestoredSeq), r.RestoredHash,
-			u64(r.SignedSeq), r.SignedHash} {
-			b = binary.BigEndian.AppendUint16(b, uint16(len(f)))
-			b = append(b, f...)
-		}
+	if b == nil || !format.Fits(more...) {
+		return nil // no hash: a field too long for its length to say
+	}
+	for _, f := range more {
+		b = binary.BigEndian.AppendUint16(b, uint16(len(f)))
+		b = append(b, f...)
 	}
 	sum := sha256.Sum256(b)
 	return sum[:]
+}
+
+// chains says whether an entry's hash is its own after prev: an entry with no hash never chains.
+func chains(e Entry, prev []byte) bool {
+	h := Hash(e, prev)
+	return h != nil && bytes.Equal(h, e.Hash)
 }
 
 func u64(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
@@ -168,36 +174,31 @@ type Head struct {
 
 func (h Head) chain() Chain { return Chain{h.Region, h.Account, h.Organisation, h.Environment} }
 
-// Bytes are the bytes a head's signature covers.
+// Bytes are the bytes a head's signature covers; nil for a head with a field too long for its
+// length to say, which no signature covers.
 func (h Head) Bytes() []byte {
 	return format.Binding("audit-head", []byte(h.Region), []byte(h.Account), []byte(h.Organisation), []byte(h.Environment),
 		binary.BigEndian.AppendUint64(nil, h.Seq), h.Hash, u64(h.Restores), []byte(h.SignedAt), []byte(h.KeyID))
 }
 
-// Key is a public key that signs heads, as GET /v1/audit/keys publishes it: the time it signs
-// from and, once retired, until; a key made by a rotation names the key it replaced, and carries
-// that key's signature of the rotation.
+// Key is a public key that signs heads, as GET /v1/audit/keys publishes it: its algorithm (Ed25519
+// or P256), the time it signs from and, once retired, until; a key made by a rotation names the
+// key it replaced, and carries that key's signature of the rotation.
 type Key struct {
 	ID                string     `json:"id"`
 	Algorithm         string     `json:"algorithm"`
-	PublicKey         Base64     `json:"public_key"` // the uncompressed point
+	PublicKey         Base64     `json:"public_key"` // in its algorithm's form
 	Since             time.Time  `json:"since"`
 	Until             *time.Time `json:"until,omitempty"`
 	RotatedFrom       string     `json:"rotated_from,omitempty"`
 	RotationSignature Base64     `json:"rotation_signature,omitempty"`
 }
 
-// RotationBytes are the bytes the key a rotation replaced signs.
+// RotationBytes are the bytes the key a rotation replaced signs: they name the key's algorithm,
+// so it is taken in as of that algorithm alone. Nil for a field too long for its length to say.
 func (k Key) RotationBytes() []byte {
-	return format.Binding("audit-key-rotation", []byte(k.RotatedFrom), []byte(k.ID), k.PublicKey,
+	return format.Binding("audit-key-rotation", []byte(k.RotatedFrom), []byte(k.ID), []byte(k.Algorithm), k.PublicKey,
 		[]byte(k.Since.UTC().Format(TimeFormat)))
-}
-
-func (k Key) public() (*ecdsa.PublicKey, error) {
-	if k.Algorithm != Algorithm {
-		return nil, fmt.Errorf("key %s is no %s key", k.ID, Algorithm)
-	}
-	return ecdsa.ParseUncompressedPublicKey(elliptic.P256(), k.PublicKey)
 }
 
 // The ways keys and exports do not check.
@@ -215,25 +216,30 @@ var (
 )
 
 // Pin takes into the pinned keys every published key a pinned one was rotated to, in order: one
-// that names a pinned key in rotated_from, signed by it, and dated after that key's own since.
-// The key it replaced then signs only until it. A published key of no rotation from a pinned key
-// is left out. Refused: a rotation whose signature does not check; a pinned id published with
-// another public key; a second rotation from one key, whether the first is pinned already (a
-// pinned key names it, or it is retired at another time) or published beside it, so that the
-// private half of a retired key, kept anywhere, never forks the keys.
+// that names a pinned key in rotated_from, signed by it in its algorithm, and dated after that
+// key's own since. The key it replaced then signs only until it. A published key of no rotation
+// from a pinned key is left out. Refused: a pinned key, or a rotation to a key, of an algorithm
+// this library does not implement or not of its algorithm's form; a rotation whose signature does
+// not check; a pinned id published with another public key or algorithm; a second rotation from
+// one key, whether the first is pinned already (a pinned key names it, or it is retired at
+// another time) or published beside it, so that the private half of a retired key, kept
+// anywhere, never forks the keys.
 func Pin(pinned, published []Key) ([]Key, error) {
 	out := append([]Key(nil), pinned...)
 	index := map[string]int{}
 	rotated := map[string]bool{}
 	for i, k := range out {
+		if checkKey(k.Algorithm, k.PublicKey) != nil {
+			return nil, fmt.Errorf("%w: the pinned %s is no %s key this library checks", ErrRotation, k.ID, k.Algorithm)
+		}
 		index[k.ID] = i
 		if k.RotatedFrom != "" {
 			rotated[k.RotatedFrom] = true
 		}
 	}
 	for _, k := range published {
-		if i, ok := index[k.ID]; ok && !bytes.Equal(out[i].PublicKey, k.PublicKey) {
-			return nil, fmt.Errorf("%w: key %s is published with another public key", ErrRotation, k.ID)
+		if i, ok := index[k.ID]; ok && (!bytes.Equal(out[i].PublicKey, k.PublicKey) || out[i].Algorithm != k.Algorithm) {
+			return nil, fmt.Errorf("%w: key %s is published with another public key or algorithm", ErrRotation, k.ID)
 		}
 	}
 	for added := true; added; {
@@ -247,12 +253,10 @@ func Pin(pinned, published []Key) ([]Key, error) {
 				continue
 			}
 			from := out[i]
-			public, err := from.public()
-			sum := sha256.Sum256(k.RotationBytes())
 			switch {
-			case err != nil || k.Algorithm != Algorithm:
-				return nil, fmt.Errorf("%w: %s from %s: no %s key", ErrRotation, k.ID, from.ID, Algorithm)
-			case !ecdsa.VerifyASN1(public, sum[:], k.RotationSignature):
+			case checkKey(k.Algorithm, k.PublicKey) != nil:
+				return nil, fmt.Errorf("%w: %s is no %s key this library checks", ErrRotation, k.ID, k.Algorithm)
+			case verify(from.Algorithm, from.PublicKey, k.RotationBytes(), k.RotationSignature) != nil:
 				return nil, fmt.Errorf("%w: %s from %s", ErrRotation, k.ID, from.ID)
 			case rotated[from.ID], from.Until != nil && !from.Until.Equal(k.Since):
 				return nil, fmt.Errorf("%w: a second rotation from %s", ErrRotation, from.ID)
@@ -271,19 +275,17 @@ func Pin(pinned, published []Key) ([]Key, error) {
 	return out, nil
 }
 
-// Verify checks a head's signature with the pinned key its id names, signed within that key's
-// time.
+// Verify checks a head's signature with the pinned key its id names, in that key's algorithm,
+// signed within that key's time.
 func (h Head) Verify(pinned []Key) error {
 	for _, k := range pinned {
 		if k.ID != h.KeyID {
 			continue
 		}
-		public, err := k.public()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrUnknownKey, err)
-		}
-		sum := sha256.Sum256(h.Bytes())
-		if !ecdsa.VerifyASN1(public, sum[:], h.Signature) {
+		switch err := verify(k.Algorithm, k.PublicKey, h.Bytes(), h.Signature); {
+		case errors.Is(err, errKey):
+			return fmt.Errorf("%w: key %s is no %s key this library checks", ErrUnknownKey, k.ID, k.Algorithm)
+		case err != nil:
 			return ErrSignature
 		}
 		at, err := time.Parse(TimeFormat, h.SignedAt)
@@ -369,7 +371,7 @@ func VerifyExport(export io.Reader, pinned []Key, last *Head) (Checked, error) {
 					}
 					seq, base, hashes = start-1, start-1, [][]byte{prev}
 				}
-				if e.Seq != seq+1 || !bytes.Equal(e.Prev, prev) || !bytes.Equal(Hash(e, prev), e.Hash) {
+				if e.Seq != seq+1 || !bytes.Equal(e.Prev, prev) || !chains(e, prev) {
 					if last != nil && anchored && start == last.Seq+1 && out.Entries == 0 {
 						return Checked{}, fmt.Errorf("%w: entry %d does not follow it", ErrRollback, e.Seq)
 					}

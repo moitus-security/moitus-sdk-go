@@ -3,11 +3,12 @@ module github.com/moitus-security/moitus-sdk-go
 go 1.27.4
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/aws/smithy-go v1.28.11
-	github.com/moitus-security/moitus-api v0.0.0-20261207230521-0059a1198ee2
+	github.com/moitus-security/moitus-api v0.0.0-20261219221611-2d7807c4e819
 )
 
 require (

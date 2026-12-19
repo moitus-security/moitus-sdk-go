@@ -2,10 +2,8 @@ package moitus_test
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -75,8 +73,11 @@ func contractChain(t *testing.T) ([]audit.Entry, audit.Head, audit.Key) {
 	t.Helper()
 	raw, _ := vectors.Files.ReadFile("audit.json")
 	var file struct {
-		PublicKey string `json:"public_key"`
-		Chains    []struct {
+		Key struct {
+			ID, Algorithm string
+			PublicKey     string `json:"public_key"`
+		} `json:"key"`
+		Chains []struct {
 			Entries []audit.Entry `json:"entries"`
 			Head    struct {
 				audit.Head
@@ -89,8 +90,8 @@ func contractChain(t *testing.T) ([]audit.Entry, audit.Head, audit.Key) {
 	}
 	head := file.Chains[0].Head.Head
 	head.Signature, _ = hex.DecodeString(file.Chains[0].Head.Signature)
-	public, _ := hex.DecodeString(file.PublicKey)
-	return file.Chains[0].Entries, head, audit.Key{ID: "test-audit-1", Algorithm: audit.Algorithm, PublicKey: public,
+	public, _ := hex.DecodeString(file.Key.PublicKey)
+	return file.Chains[0].Entries, head, audit.Key{ID: file.Key.ID, Algorithm: file.Key.Algorithm, PublicKey: public,
 		Since: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 }
 
@@ -106,14 +107,9 @@ func auditClient(t *testing.T, r *region, organisation ...string) *moitus.Client
 	return c
 }
 
-func signWith(t *testing.T, priv *ecdsa.PrivateKey, b []byte) []byte {
+func signWith(t *testing.T, priv ed25519.PrivateKey, b []byte) []byte {
 	t.Helper()
-	sum := sha256.Sum256(b)
-	sig, err := ecdsa.SignASN1(rand.Reader, priv, sum[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sig
+	return ed25519.Sign(priv, b)
 }
 
 // CheckAudit checks the contract's chain with its pinned key alone, then only what follows the
@@ -156,12 +152,10 @@ func TestTheAuditChainIsCheckedWithThePinnedKeys(t *testing.T) {
 func TestTheAuditCheckFollowsARotation(t *testing.T) {
 	entries, head, _ := contractChain(t)
 	day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	oldPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	newPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	oldPublic, _ := oldPriv.PublicKey.Bytes()
-	newPublic, _ := newPriv.PublicKey.Bytes()
-	old := audit.Key{ID: "audit-us-1", Algorithm: audit.Algorithm, PublicKey: oldPublic, Since: day}
-	next := audit.Key{ID: "audit-us-2", Algorithm: audit.Algorithm, PublicKey: newPublic, Since: day.Add(24 * time.Hour), RotatedFrom: old.ID}
+	oldPublic, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
+	newPublic, newPriv, _ := ed25519.GenerateKey(rand.Reader)
+	old := audit.Key{ID: "audit-us-1", Algorithm: audit.Ed25519, PublicKey: audit.Base64(oldPublic), Since: day}
+	next := audit.Key{ID: "audit-us-2", Algorithm: audit.Ed25519, PublicKey: audit.Base64(newPublic), Since: day.Add(24 * time.Hour), RotatedFrom: old.ID}
 	next.RotationSignature = signWith(t, oldPriv, next.RotationBytes())
 	retired := old
 	retired.Until = &next.Since
@@ -175,9 +169,8 @@ func TestTheAuditCheckFollowsARotation(t *testing.T) {
 		t.Fatalf("after the rotation: %+v %v", checked, err)
 	}
 
-	forkPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	forkPublic, _ := forkPriv.PublicKey.Bytes()
-	fork := audit.Key{ID: "audit-us-3", Algorithm: audit.Algorithm, PublicKey: forkPublic, Since: day.Add(30 * time.Hour), RotatedFrom: old.ID}
+	forkPublic, forkPriv, _ := ed25519.GenerateKey(rand.Reader)
+	fork := audit.Key{ID: "audit-us-3", Algorithm: audit.Ed25519, PublicKey: audit.Base64(forkPublic), Since: day.Add(30 * time.Hour), RotatedFrom: old.ID}
 	fork.RotationSignature = signWith(t, oldPriv, fork.RotationBytes())
 	head.KeyID = fork.ID
 	head.Signature = signWith(t, forkPriv, head.Bytes())

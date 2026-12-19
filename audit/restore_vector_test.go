@@ -2,9 +2,6 @@ package audit
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -55,7 +52,7 @@ func contractRestores(t *testing.T) restoreVectors {
 		t.Fatal(err)
 	}
 	var v restoreVectors
-	if err := json.Unmarshal(raw, &v); err != nil || len(v.Restored) != 3 || len(v.Refused) != 9 {
+	if err := json.Unmarshal(raw, &v); err != nil || len(v.Restored) != 3 || len(v.Refused) != 12 {
 		t.Fatalf("the contract's restores: %v", err)
 	}
 	return v
@@ -112,15 +109,18 @@ func TestTheContractsRestoresCheck(t *testing.T) {
 func TestTheContractsRefusedExportsAreRefused(t *testing.T) {
 	_, keys, _ := contract(t)
 	want := map[string]error{
-		"a head whose count is below the last head's":                              ErrRollback,
-		"an audit.restored entry whose count does not rise":                        ErrRestore,
-		"a restored_hash that is not the chain's hash at R":                        ErrRestore,
-		"checked_seq after restored_seq":                                           ErrRestore,
-		"restored_seq not before signed_seq":                                       ErrRestore,
-		"a head whose count is not its last audit.restored entry's":                ErrChain,
-		"a head of the lost line at signed_seq with another hash than signed_hash": ErrRollback,
-		"an audit.restored entry without restored":                                 ErrRestore,
-		"restored on an entry of another type":                                     ErrRestore,
+		"a head whose count is below the last head's":                                     ErrRollback,
+		"an audit.restored entry whose count does not rise":                               ErrRestore,
+		"a restored_hash that is not the chain's hash at R":                               ErrRestore,
+		"checked_seq after restored_seq":                                                  ErrRestore,
+		"restored_seq not before signed_seq":                                              ErrRestore,
+		"a head whose count is not its last audit.restored entry's":                       ErrChain,
+		"a head of the lost line at signed_seq with another hash than signed_hash":        ErrRollback,
+		"an audit.restored entry without restored":                                        ErrRestore,
+		"restored on an entry of another type":                                            ErrRestore,
+		"a head whose ECDSA signature has n - s, the same signature but for its encoding": ErrSignature,
+		"a head whose ECDSA signature is r and s side by side, not DER":                   ErrSignature,
+		"a head whose ECDSA signature has a third INTEGER inside its SEQUENCE":            ErrSignature,
 	}
 	for _, c := range contractRestores(t).Refused {
 		var last *Head
@@ -145,12 +145,7 @@ func (s signer) sealHead(t *testing.T, entries []Entry, restores uint64) Head {
 	e := entries[len(entries)-1]
 	h := Head{Region: e.Region, Account: e.Account, Organisation: e.Organisation, Environment: e.Environment, Seq: e.Seq,
 		Hash: e.Hash, Restores: restores, SignedAt: "2026-12-05T10:00:00.000Z", KeyID: s.key.ID}
-	digest := sha256.Sum256(h.Bytes())
-	sig, err := ecdsa.SignASN1(rand.Reader, s.priv, digest[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.Signature = sig
+	h.Signature = sign(t, s.priv, h.Bytes())
 	return h
 }
 

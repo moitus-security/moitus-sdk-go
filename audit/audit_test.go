@@ -2,13 +2,12 @@ package audit
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +31,7 @@ func contract(t *testing.T) (chains []vectorChain, pinned []Key, other Entry) {
 		t.Fatal(err)
 	}
 	var file struct {
-		PublicKey    string                `json:"public_key"`
+		Key          contractKey           `json:"key"`
 		Chains       []vectorChain         `json:"chains"`
 		OtherAccount struct{ Entry Entry } `json:"other_account"`
 	}
@@ -44,9 +43,30 @@ func contract(t *testing.T) (chains []vectorChain, pinned []Key, other Entry) {
 			t.Fatal(err)
 		}
 	}
-	public, _ := hex.DecodeString(file.PublicKey)
-	return file.Chains, []Key{{ID: "test-audit-1", Algorithm: Algorithm, PublicKey: public,
-		Since: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}}, file.OtherAccount.Entry
+	return file.Chains, []Key{file.Key.key(t)}, file.OtherAccount.Entry
+}
+
+// contractKey is a key of the contract's vectors: as GET /v1/audit/keys publishes it, its public
+// key in hex.
+type contractKey struct {
+	ID          string `json:"id"`
+	Algorithm   string `json:"algorithm"`
+	PublicKey   string `json:"public_key"`
+	Since       string `json:"since"`
+	RotatedFrom string `json:"rotated_from"`
+}
+
+func (c contractKey) key(t *testing.T) Key {
+	t.Helper()
+	public, err := hex.DecodeString(c.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	since, err := time.Parse(TimeFormat, c.Since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Key{ID: c.ID, Algorithm: c.Algorithm, PublicKey: public, Since: since, RotatedFrom: c.RotatedFrom}
 }
 
 func exportOf(entries []Entry, head Head) []byte {
@@ -143,31 +163,35 @@ func TestAnExportThatWasChangedDoesNotCheck(t *testing.T) {
 	if err := head.Verify(nil); !errors.Is(err, ErrUnknownKey) {
 		t.Errorf("no key pinned: %v", err)
 	}
+	// The key names its algorithm; another one, or one this library does not implement, checks
+	// nothing.
+	for _, algorithm := range []string{"none", "", "ml-dsa-65", Ed25519} {
+		k := pinned[0]
+		k.Algorithm = algorithm
+		if err := head.Verify([]Key{k}); !errors.Is(err, ErrUnknownKey) {
+			t.Errorf("test-audit-1 as %q: %v", algorithm, err)
+		}
+	}
 }
 
+// signer is a key that signs heads, Ed25519: the contract's vectors check P-256.
 type signer struct {
 	key  Key
-	priv *ecdsa.PrivateKey
+	priv ed25519.PrivateKey
 }
 
 func newSigner(t *testing.T, id string, since time.Time) signer {
 	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	public, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	public, _ := priv.PublicKey.Bytes()
-	return signer{Key{ID: id, Algorithm: Algorithm, PublicKey: public, Since: since}, priv}
+	return signer{Key{ID: id, Algorithm: Ed25519, PublicKey: Base64(public), Since: since}, priv}
 }
 
-func sign(t *testing.T, priv *ecdsa.PrivateKey, b []byte) []byte {
+func sign(t *testing.T, priv ed25519.PrivateKey, b []byte) []byte {
 	t.Helper()
-	sum := sha256.Sum256(b)
-	sig, err := ecdsa.SignASN1(rand.Reader, priv, sum[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sig
+	return ed25519.Sign(priv, b)
 }
 
 // rotate makes next the key from was rotated to: signed by from, from's until its since.
@@ -257,5 +281,80 @@ func TestARotatedKeyIsPinnedThroughTheKeyItReplaced(t *testing.T) {
 	}
 	if again, err := Pin(retired, []Key{twoKey}); err != nil || len(again) != 2 {
 		t.Errorf("the rotation a retired key was retired by: %+v %v", again, err)
+	}
+}
+
+// Pin keeps no key that checks nothing: a pinned key of an algorithm this library does not
+// implement, or not of its form, is refused with everything it pins, and so is a pinned key's id
+// published again under another algorithm or public key.
+func TestPinRefusesAKeyThatChecksNothing(t *testing.T) {
+	_, pinned, _ := contract(t)
+	first := pinned[0]
+	if got, err := Pin([]Key{first}, nil); err != nil || len(got) != 1 {
+		t.Fatalf("the contract's key, pinned: %+v %v", got, err)
+	}
+	for name, changed := range map[string]func(*Key){
+		"of algorithm none":    func(k *Key) { k.Algorithm = "none" },
+		"named Ed25519":        func(k *Key) { k.Algorithm = Ed25519 },
+		"the Ed25519 identity": func(k *Key) { k.Algorithm, k.PublicKey = Ed25519, append([]byte{1}, make([]byte, 31)...) },
+		"a point off the curve": func(k *Key) {
+			k.PublicKey = append(bytes.Clone(k.PublicKey[:64]), k.PublicKey[64]^1)
+		},
+		"with no public key": func(k *Key) { k.PublicKey = nil },
+	} {
+		bad := first
+		changed(&bad)
+		if _, err := Pin([]Key{bad}, nil); !errors.Is(err, ErrRotation) {
+			t.Errorf("a pinned key %s: %v", name, err)
+		}
+		if _, err := Pin([]Key{first}, []Key{bad}); !errors.Is(err, ErrRotation) {
+			t.Errorf("the pinned key published again, %s: %v", name, err)
+		}
+	}
+}
+
+// A head checks only with a signature that checks: any signature its key refuses, of whatever
+// form, is ErrSignature, never a head that checks; a head too long for its format to say checks
+// with no signature.
+func TestAHeadFailsClosed(t *testing.T) {
+	chains, pinned, _ := contract(t)
+	h := chains[0].Head.Head
+	for name, sig := range map[string][]byte{
+		"empty":                 nil,
+		"a byte after its DER":  append(bytes.Clone(h.Signature), 0),
+		"64 bytes, not DER":     make([]byte, 64),
+		"a signature truncated": h.Signature[:len(h.Signature)-1],
+	} {
+		changed := h
+		changed.Signature = sig
+		if err := changed.Verify(pinned); !errors.Is(err, ErrSignature) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	long := h
+	long.KeyID = pinned[0].ID
+	long.Region = strings.Repeat("u", 0x10000)
+	if long.Bytes() != nil {
+		t.Error("a head with a field of 65,536 bytes has bytes")
+	}
+	if err := long.Verify(pinned); !errors.Is(err, ErrSignature) {
+		t.Errorf("a head too long for its format: %v", err)
+	}
+}
+
+// An entry with a field too long for its length to say, a restore's hash among them, has no hash
+// (nil), and so never chains.
+func TestAnEntryTooLongForItsFormatHasNoHash(t *testing.T) {
+	chains, _, _ := contract(t)
+	e := chains[0].Entries[0]
+	long := e
+	long.Purpose = strings.Repeat("p", 0x10000)
+	if Hash(long, make([]byte, 32)) != nil {
+		t.Error("an entry with a purpose of 65,536 bytes has a hash")
+	}
+	restored := e
+	restored.Restored = &Restored{RestoredHash: make([]byte, 0x10000)}
+	if Hash(restored, make([]byte, 32)) != nil {
+		t.Error("an entry with a restored hash of 65,536 bytes has a hash")
 	}
 }

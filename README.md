@@ -118,6 +118,14 @@ exports the chain from after the last head checked and checks every entry and th
 (`audit.VerifyExport`), refusing a chain rewritten behind that head, and one of another region or
 organisation than the Client's (with `account`, the account's own chain).
 
+Each key carries its algorithm, `audit.Ed25519` or `audit.P256` (ECDSA P-256), and a head or a
+rotation is checked in its key's algorithm alone, in its one encoding (moitus-api
+`formats/README.md`, "Signatures"); a rotation may move to a key of the other algorithm. A key of
+any other algorithm, or not of its algorithm's form (an Ed25519 key in a non-canonical encoding or
+of small order, a P-256 key not the uncompressed point on the curve), is never pinned, whether
+pinned by you or published, and checks nothing. A head whose signature does not check, of
+whatever form, is `ErrSignature`.
+
 When moitus's audit log was restored from a backup, an operator accepted the restore and the chain
 records it in an `audit.restored` entry: which entries the vault checked, which the backup kept,
 which were lost, and who accepted it (`check.Restores`, each entry's `Restored` and `Caller`). The

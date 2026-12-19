@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/moitus-security/moitus-api/formats/vectors"
@@ -180,5 +181,45 @@ func TestNothingTheContractRefusesIsSealed(t *testing.T) {
 	}
 	if _, err := Open(key, o, "patients.phone", a[:len(a)-1]); !errors.Is(err, ErrDoesNotOpen) {
 		t.Errorf("a value cut by a byte: %v", err)
+	}
+}
+
+// A field longer than its two-byte length can say binds nothing (nil), as moitus refuses it: its
+// length is never written modulo 65536.
+func TestAFieldTooLongBindsNothing(t *testing.T) {
+	if Binding("audit-head", make([]byte, 0xffff)) == nil {
+		t.Error("a field of 65,535 bytes")
+	}
+	if b := Binding("audit-head", []byte("us"), make([]byte, 0x10000)); b != nil {
+		t.Errorf("a field of 65,536 bytes bound as %d bytes", len(b))
+	}
+}
+
+// An index key is derived only for an owner and a field that Seal and Open take: one too long
+// for its binding to say would share its key with every other such owner.
+func TestNoIndexKeyForAnOwnerOrFieldSealRefuses(t *testing.T) {
+	var v struct {
+		Cases []struct {
+			IndexSecret string `json:"index_secret"`
+			Owner       owner  `json:"owner"`
+			Field       string `json:"field"`
+			Version     uint32 `json:"version"`
+		} `json:"cases"`
+	}
+	load(t, "index.json", &v)
+	c := v.Cases[0]
+	secret := unhex(t, c.IndexSecret)
+	long := c.Owner.owner()
+	long.Region = strings.Repeat("u", 0x10000)
+	if _, err := IndexKey(secret, long, c.Field, c.Version); err == nil {
+		t.Error("an index key for a region of 65,536 bytes")
+	}
+	for _, field := range []string{strings.Repeat("f", 0x10000), "", "moitus.own"} {
+		if _, err := IndexKey(secret, c.Owner.owner(), field, c.Version); err == nil {
+			t.Errorf("an index key for field %.20q", field)
+		}
+	}
+	if _, err := IndexKey(secret, c.Owner.owner(), c.Field, c.Version); err != nil {
+		t.Errorf("the contract's index key: %v", err)
 	}
 }
